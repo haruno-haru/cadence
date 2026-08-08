@@ -1,5 +1,7 @@
 UNAME_S := $(shell uname -s)
-BUILD_LINUX := $(or $(filter Linux,$(UNAME_S)),$(if $(CROSSCOMPILE),Linux,),$(if $(findstring linux,$(CC)),Linux,))
+CC ?= cc
+CC_MACHINE := $(shell $(CC) -dumpmachine 2>/dev/null)
+BUILD_LINUX := $(or $(filter Linux,$(UNAME_S)),$(if $(CROSSCOMPILE),Linux,),$(if $(findstring linux,$(CC)),Linux,),$(if $(findstring linux,$(CC_MACHINE)),Linux,))
 
 PRIV_DIR := $(if $(MIX_APP_PATH),$(MIX_APP_PATH)/priv,priv)
 TARGET := $(PRIV_DIR)/cadence_nif.so
@@ -8,10 +10,9 @@ SRC := c_src/cadence_nif.c
 .PHONY: all clean
 
 ifeq ($(BUILD_LINUX),Linux)
-CC ?= cc
 ERTS_INCLUDE_DIR ?= $(shell erl -noshell -eval 'io:format("~s/erts-~s/include", [code:root_dir(), erlang:system_info(version)]), halt().')
 
-CFLAGS_COMMON := -std=c11 -O2 -fPIC -Wall -Wextra -Werror=implicit-function-declaration -I$(ERTS_INCLUDE_DIR)
+CFLAGS_COMMON := -std=c11 -O2 -fPIC -D_FILE_OFFSET_BITS=64 -Wall -Wextra -Werror=implicit-function-declaration -I$(ERTS_INCLUDE_DIR)
 LDFLAGS_COMMON := -shared
 
 all: $(TARGET)

@@ -29,12 +29,29 @@ defmodule Cadence.Frame do
   @spec poll(
           Address.logical() | Address.logical_name(),
           Address.logical() | Address.logical_name()
-        ) :: t()
+        ) :: {:ok, t()} | {:error, term()}
   def poll(initiator, destination) do
-    init = Address.logical!(initiator)
-    dest = Address.logical!(destination)
-    raw = <<init <<< 4 ||| dest>>
-    %__MODULE__{initiator: init, destination: dest, opcode: nil, operands: <<>>, raw: raw}
+    with {:ok, init} <- Address.logical(initiator),
+         {:ok, dest} <- Address.logical(destination) do
+      raw = <<init <<< 4 ||| dest>>
+
+      {:ok,
+       %__MODULE__{initiator: init, destination: dest, opcode: nil, operands: <<>>, raw: raw}}
+    end
+  end
+
+  @doc """
+  Same as `poll/2` but raises `ArgumentError` on invalid logical addresses.
+  """
+  @spec poll!(
+          Address.logical() | Address.logical_name(),
+          Address.logical() | Address.logical_name()
+        ) :: t()
+  def poll!(initiator, destination) do
+    case poll(initiator, destination) do
+      {:ok, frame} -> frame
+      {:error, reason} -> raise ArgumentError, "invalid CEC poll frame: #{inspect(reason)}"
+    end
   end
 
   @doc """
@@ -47,6 +64,8 @@ defmodule Cadence.Frame do
           binary()
         ) :: {:ok, t()} | {:error, term()}
   def new(initiator, destination, opcode, operands \\ <<>>)
+
+  def new(initiator, destination, opcode, operands)
       when is_integer(opcode) and opcode in 0..255 and is_binary(operands) do
     with {:ok, init} <- Address.logical(initiator),
          {:ok, dest} <- Address.logical(destination) do
@@ -67,18 +86,27 @@ defmodule Cadence.Frame do
     end
   end
 
+  def new(_initiator, _destination, opcode, _operands)
+      when not (is_integer(opcode) and opcode in 0..255) do
+    {:error, {:invalid_opcode, opcode}}
+  end
+
+  def new(_initiator, _destination, _opcode, operands) do
+    {:error, {:invalid_operands, operands}}
+  end
+
   @doc """
   Encodes a `%Cadence.Frame{}` into its raw wire binary (1..16 bytes).
   """
   @spec encode(t()) :: {:ok, binary()} | {:error, term()}
   def encode(%__MODULE__{initiator: init, destination: dest, opcode: nil, operands: <<>>})
-      when init in 0..15 and dest in 0..15 do
+      when is_integer(init) and init in 0..15 and is_integer(dest) and dest in 0..15 do
     {:ok, <<init <<< 4 ||| dest>>}
   end
 
   def encode(%__MODULE__{initiator: init, destination: dest, opcode: op, operands: operands})
-      when init in 0..15 and dest in 0..15 and is_integer(op) and op in 0..255 and
-             is_binary(operands) do
+      when is_integer(init) and init in 0..15 and is_integer(dest) and dest in 0..15 and
+             is_integer(op) and op in 0..255 and is_binary(operands) do
     if byte_size(operands) + 2 > @max_msg_size do
       {:error, :frame_too_large}
     else
@@ -123,4 +151,39 @@ defmodule Cadence.Frame do
   @spec broadcast?(t()) :: boolean()
   def broadcast?(%__MODULE__{destination: 15}), do: true
   def broadcast?(_), do: false
+end
+
+defimpl Inspect, for: Cadence.Frame do
+  alias Cadence.Address
+
+  def inspect(%Cadence.Frame{} = frame, _opts) do
+    init = format_addr(frame.initiator)
+    dest = format_addr(frame.destination)
+
+    body =
+      case frame.opcode do
+        nil ->
+          "POLL"
+
+        op when is_integer(op) and op in 0..255 ->
+          op_hex = "0x" <> (op |> Integer.to_string(16) |> String.pad_leading(2, "0"))
+
+          if is_binary(frame.operands) and byte_size(frame.operands) > 0 do
+            "#{op_hex} #{Base.encode16(frame.operands, case: :upper)}"
+          else
+            op_hex
+          end
+
+        other ->
+          Kernel.inspect(other)
+      end
+
+    "#Cadence.Frame<#{init} -> #{dest} #{body}>"
+  end
+
+  defp format_addr(addr) when is_integer(addr) and addr in 0..15 do
+    "#{addr}(#{Address.logical_name(addr)})"
+  end
+
+  defp format_addr(other), do: Kernel.inspect(other)
 end

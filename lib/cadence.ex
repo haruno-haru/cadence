@@ -8,20 +8,38 @@ defmodule Cadence do
 
   ## Quick Start
 
-      {:ok, bus} = Cadence.Bus.start_link(device: "/dev/cec0", osd_name: "LivingRoom")
+      {:ok, bus} = Cadence.start_link(device: "/dev/cec0", osd_name: "LivingRoom")
       :ok = Cadence.Bus.subscribe(bus)
       {:ok, _} = Cadence.Bus.wake_and_activate(bus)
       {:ok, _} = Cadence.Bus.volume_up(bus, :audio_system)
       {:ok, devices} = Cadence.Bus.scan_topology(bus)
   """
 
-  alias Cadence.{Adapter, Address, NIF}
+  alias Cadence.{Adapter, Address, Bus, NIF}
+
+  @doc """
+  Returns a supervision child specification for `Cadence.Bus`.
+  """
+  @spec child_spec(keyword()) :: Supervisor.child_spec()
+  defdelegate child_spec(opts), to: Bus
+
+  @doc """
+  Starts a supervised `Cadence.Bus` process. Delegates to `Cadence.Bus.start_link/1`.
+  """
+  @spec start_link(keyword()) :: GenServer.on_start()
+  def start_link(opts \\ []), do: Bus.start_link(opts)
 
   @doc """
   Returns `true` when the Linux CEC NIF is loaded and available.
   """
   @spec available?() :: boolean()
   def available?, do: NIF.loaded?()
+
+  @doc """
+  Returns the NIF load error reason when `available?/0` is `false`, or `nil` when loaded.
+  """
+  @spec load_error() :: term() | nil
+  def load_error, do: NIF.load_error()
 
   @doc """
   Lists available `/dev/cec*` adapter paths sorted numerically.

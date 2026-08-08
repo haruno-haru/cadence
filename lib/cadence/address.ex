@@ -6,6 +6,7 @@ defmodule Cadence.Address do
   import Bitwise
 
   @phys_invalid 0xFFFF
+  @phys_regex ~r/\A[0-9a-fA-F]\.[0-9a-fA-F]\.[0-9a-fA-F]\.[0-9a-fA-F]\z/
 
   @logical_names %{
     0 => :tv,
@@ -116,48 +117,82 @@ defmodule Cadence.Address do
   end
 
   @doc """
-  Encodes a physical address tuple or `"a.b.c.d"` string into a 16-bit integer.
+  Encodes a physical address tuple, `"a.b.c.d"` string, 16-bit integer, or `nil` into `{:ok, u16}`.
+
+  Returns `{:error, :invalid_physical_address}` on malformed input.
 
   ## Examples
 
       iex> Cadence.Address.encode_physical({1, 2, 0, 0})
-      0x1200
+      {:ok, 0x1200}
 
       iex> Cadence.Address.encode_physical("1.0.0.0")
-      0x1000
+      {:ok, 0x1000}
+
+      iex> Cadence.Address.encode_physical(nil)
+      {:ok, 0xFFFF}
+
+      iex> Cadence.Address.encode_physical("1.0.0")
+      {:error, :invalid_physical_address}
   """
-  @spec encode_physical(physical() | String.t() | non_neg_integer() | nil) :: non_neg_integer()
-  def encode_physical(nil), do: @phys_invalid
-  def encode_physical(pa) when is_integer(pa) and pa >= 0 and pa <= 0xFFFF, do: pa
+  @spec encode_physical(physical() | String.t() | non_neg_integer() | nil) ::
+          {:ok, non_neg_integer()} | {:error, :invalid_physical_address}
+  def encode_physical(nil), do: {:ok, @phys_invalid}
+  def encode_physical(pa) when is_integer(pa) and pa >= 0 and pa <= 0xFFFF, do: {:ok, pa}
 
   def encode_physical({a, b, c, d})
-      when a in 0..15 and b in 0..15 and c in 0..15 and d in 0..15 do
-    a <<< 12 ||| b <<< 8 ||| c <<< 4 ||| d
+      when is_integer(a) and a in 0..15 and
+             is_integer(b) and b in 0..15 and
+             is_integer(c) and c in 0..15 and
+             is_integer(d) and d in 0..15 do
+    {:ok, a <<< 12 ||| b <<< 8 ||| c <<< 4 ||| d}
   end
 
   def encode_physical(str) when is_binary(str) do
-    case parse_physical(str) do
-      {:ok, tuple} -> encode_physical(tuple)
-      {:error, _} -> @phys_invalid
+    with {:ok, tuple} <- parse_physical(str) do
+      encode_physical(tuple)
+    end
+  end
+
+  def encode_physical(_), do: {:error, :invalid_physical_address}
+
+  @doc """
+  Same as `encode_physical/1` but raises `ArgumentError` on invalid input.
+
+  ## Examples
+
+      iex> Cadence.Address.encode_physical!({1, 2, 0, 0})
+      0x1200
+
+      iex> Cadence.Address.encode_physical!("1.0.0.0")
+      0x1000
+  """
+  @spec encode_physical!(physical() | String.t() | non_neg_integer() | nil) :: non_neg_integer()
+  def encode_physical!(pa) do
+    case encode_physical(pa) do
+      {:ok, val} -> val
+      {:error, _} -> raise ArgumentError, "invalid CEC physical address: #{inspect(pa)}"
     end
   end
 
   @doc """
-  Parses a dotted physical address string such as `"1.0.0.0"` into `{1, 0, 0, 0}`.
+  Strictly parses a dotted physical address string such as `"1.0.0.0"` into `{:ok, {1, 0, 0, 0}}`.
   """
   @spec parse_physical(String.t()) :: {:ok, physical()} | {:error, :invalid_physical_address}
   def parse_physical(str) when is_binary(str) do
-    with [sa, sb, sc, sd] <- String.split(str, "."),
-         {a, ""} <- Integer.parse(sa, 16),
-         {b, ""} <- Integer.parse(sb, 16),
-         {c, ""} <- Integer.parse(sc, 16),
-         {d, ""} <- Integer.parse(sd, 16),
-         true <- Enum.all?([a, b, c, d], &(&1 in 0..15)) do
+    if Regex.match?(@phys_regex, str) do
+      [a, b, c, d] =
+        str
+        |> String.split(".")
+        |> Enum.map(&String.to_integer(&1, 16))
+
       {:ok, {a, b, c, d}}
     else
-      _ -> {:error, :invalid_physical_address}
+      {:error, :invalid_physical_address}
     end
   end
+
+  def parse_physical(_), do: {:error, :invalid_physical_address}
 
   @doc """
   Formats a physical address tuple or 16-bit integer as `"a.b.c.d"` (or `"f.f.f.f"` when invalid).
@@ -165,11 +200,15 @@ defmodule Cadence.Address do
   @spec format_physical(physical() | non_neg_integer() | nil) :: String.t()
   def format_physical(nil), do: "f.f.f.f"
 
-  def format_physical(pa) when is_integer(pa) do
+  def format_physical(pa) when is_integer(pa) and pa >= 0 and pa <= 0xFFFF do
     pa |> decode_physical() |> format_physical()
   end
 
-  def format_physical({a, b, c, d}) do
+  def format_physical({a, b, c, d})
+      when is_integer(a) and a in 0..15 and
+             is_integer(b) and b in 0..15 and
+             is_integer(c) and c in 0..15 and
+             is_integer(d) and d in 0..15 do
     Enum.map_join([a, b, c, d], ".", &String.downcase(Integer.to_string(&1, 16)))
   end
 end

@@ -14,6 +14,7 @@ defmodule Cadence.Message do
   @op_feature_abort 0x00
   @op_image_view_on 0x04
   @op_text_view_on 0x0D
+  @op_set_menu_language 0x32
   @op_standby 0x36
   @op_user_control_pressed 0x44
   @op_user_control_released 0x45
@@ -26,6 +27,7 @@ defmodule Cadence.Message do
   @op_give_system_audio_mode_status 0x7D
   @op_system_audio_mode_status 0x7E
   @op_routing_change 0x80
+  @op_routing_information 0x81
   @op_active_source 0x82
   @op_give_physical_address 0x83
   @op_report_physical_address 0x84
@@ -36,10 +38,15 @@ defmodule Cadence.Message do
   @op_give_device_power_status 0x8F
   @op_report_power_status 0x90
   @op_get_menu_language 0x91
-  @op_set_menu_language 0x32
   @op_inactive_source 0x9D
   @op_cec_version 0x9E
   @op_get_cec_version 0x9F
+  @op_initiate_arc 0xC0
+  @op_report_arc_initiated 0xC1
+  @op_report_arc_terminated 0xC2
+  @op_request_arc_initiation 0xC3
+  @op_request_arc_termination 0xC4
+  @op_terminate_arc 0xC5
 
   @power_states %{
     0x00 => :on,
@@ -66,7 +73,9 @@ defmodule Cadence.Message do
     6 => :switch,
     7 => :processor
   }
-  @device_type_to_byte Map.new(@device_types, fn {k, v} -> {v, k} end)
+  @device_type_to_byte @device_types
+                       |> Map.new(fn {k, v} -> {v, k} end)
+                       |> Map.put(:specific, 7)
 
   @abort_reasons %{
     0 => :unrecognized_opcode,
@@ -86,8 +95,44 @@ defmodule Cadence.Message do
     :get_cec_version => @op_cec_version,
     :give_audio_status => @op_report_audio_status,
     :give_system_audio_mode_status => @op_system_audio_mode_status,
-    :get_menu_language => @op_set_menu_language
+    :get_menu_language => @op_set_menu_language,
+    :initiate_arc => @op_report_arc_initiated,
+    :terminate_arc => @op_report_arc_terminated,
+    :request_arc_initiation => @op_initiate_arc,
+    :request_arc_termination => @op_terminate_arc
   }
+
+  @type power_status ::
+          :on
+          | :standby
+          | :in_transition_standby_to_on
+          | :in_transition_on_to_standby
+          | byte()
+
+  @type cec_version :: :v1_3a | :v1_4 | :v2_0 | byte()
+
+  @type device_type ::
+          :tv
+          | :recording
+          | :reserved
+          | :tuner
+          | :playback
+          | :audio_system
+          | :switch
+          | :processor
+          | :specific
+          | byte()
+
+  @type abort_reason ::
+          :unrecognized_opcode
+          | :not_in_correct_mode
+          | :cannot_provide_source
+          | :invalid_operand
+          | :refused
+          | :unable_to_determine
+          | byte()
+
+  @type audio_volume :: 0..100 | {:unknown, 101..127}
 
   @type t ::
           :poll
@@ -104,23 +149,32 @@ defmodule Cadence.Message do
           | :give_device_power_status
           | :get_menu_language
           | :get_cec_version
-          | {:feature_abort, byte(), atom() | byte()}
+          | :initiate_arc
+          | :report_arc_initiated
+          | :report_arc_terminated
+          | :request_arc_initiation
+          | :request_arc_termination
+          | :terminate_arc
+          | {:feature_abort, byte(), abort_reason()}
           | {:set_osd_name, String.t()}
           | {:set_menu_language, String.t()}
           | {:user_control_pressed, UIKey.key()}
-          | {:system_audio_mode_request, Address.physical() | non_neg_integer() | nil}
+          | {:system_audio_mode_request,
+             Address.physical() | String.t() | non_neg_integer() | nil}
           | {:set_system_audio_mode, boolean()}
           | {:system_audio_mode_status, boolean()}
-          | {:report_audio_status, 0..100, boolean()}
-          | {:routing_change, Address.physical() | non_neg_integer(),
-             Address.physical() | non_neg_integer()}
-          | {:active_source, Address.physical() | non_neg_integer()}
-          | {:inactive_source, Address.physical() | non_neg_integer()}
-          | {:set_stream_path, Address.physical() | non_neg_integer()}
-          | {:report_physical_address, Address.physical() | non_neg_integer(), atom() | byte()}
+          | {:report_audio_status, audio_volume(), boolean()}
+          | {:routing_change, Address.physical() | String.t() | non_neg_integer(),
+             Address.physical() | String.t() | non_neg_integer()}
+          | {:routing_information, Address.physical() | String.t() | non_neg_integer()}
+          | {:active_source, Address.physical() | String.t() | non_neg_integer()}
+          | {:inactive_source, Address.physical() | String.t() | non_neg_integer()}
+          | {:set_stream_path, Address.physical() | String.t() | non_neg_integer()}
+          | {:report_physical_address, Address.physical() | String.t() | non_neg_integer(),
+             device_type()}
           | {:device_vendor_id, non_neg_integer()}
-          | {:report_power_status, atom() | byte()}
-          | {:cec_version, atom() | byte()}
+          | {:report_power_status, power_status()}
+          | {:cec_version, cec_version()}
           | {:raw, byte(), binary()}
 
   @doc """
@@ -131,6 +185,30 @@ defmodule Cadence.Message do
   def expected_reply_opcode(_), do: 0
 
   @doc """
+  Sanitizes an OSD name to at most 14 printable ASCII bytes (`0x20..0x7E`).
+
+  Non-ASCII bytes and control characters are removed without splitting UTF-8 sequences.
+  """
+  @spec sanitize_osd_name(binary()) :: binary()
+  def sanitize_osd_name(name) when is_binary(name) do
+    sanitized = for <<b <- name>>, b in 0x20..0x7E, into: <<>>, do: <<b>>
+    binary_part(sanitized, 0, min(byte_size(sanitized), 14))
+  end
+
+  @doc false
+  @spec encode_power_status(term()) :: {:ok, byte()} | {:error, {:invalid_power_status, term()}}
+  def encode_power_status(status) when is_integer(status) and status in 0..255, do: {:ok, status}
+
+  def encode_power_status(status) when is_atom(status) do
+    case Map.fetch(@power_to_byte, status) do
+      {:ok, b} -> {:ok, b}
+      :error -> {:error, {:invalid_power_status, status}}
+    end
+  end
+
+  def encode_power_status(other), do: {:error, {:invalid_power_status, other}}
+
+  @doc """
   Encodes a high-level command into a `%Cadence.Frame{}`.
   """
   @spec encode(
@@ -139,12 +217,7 @@ defmodule Cadence.Message do
           t()
         ) ::
           {:ok, Frame.t()} | {:error, term()}
-  def encode(initiator, destination, :poll) do
-    with {:ok, init} <- Address.logical(initiator),
-         {:ok, dest} <- Address.logical(destination) do
-      {:ok, Frame.poll(init, dest)}
-    end
-  end
+  def encode(initiator, destination, :poll), do: Frame.poll(initiator, destination)
 
   def encode(init, dest, :image_view_on), do: Frame.new(init, dest, @op_image_view_on)
   def encode(init, dest, :text_view_on), do: Frame.new(init, dest, @op_text_view_on)
@@ -173,20 +246,41 @@ defmodule Cadence.Message do
 
   def encode(init, dest, :get_menu_language), do: Frame.new(init, dest, @op_get_menu_language)
   def encode(init, dest, :get_cec_version), do: Frame.new(init, dest, @op_get_cec_version)
+  def encode(init, dest, :initiate_arc), do: Frame.new(init, dest, @op_initiate_arc)
 
-  def encode(init, dest, {:feature_abort, orig_op, reason}) when orig_op in 0..255 do
-    r = if is_integer(reason), do: reason, else: Map.get(@abort_to_byte, reason, 0)
-    Frame.new(init, dest, @op_feature_abort, <<orig_op, r>>)
+  def encode(init, dest, :report_arc_initiated),
+    do: Frame.new(init, dest, @op_report_arc_initiated)
+
+  def encode(init, dest, :report_arc_terminated),
+    do: Frame.new(init, dest, @op_report_arc_terminated)
+
+  def encode(init, dest, :request_arc_initiation),
+    do: Frame.new(init, dest, @op_request_arc_initiation)
+
+  def encode(init, dest, :request_arc_termination),
+    do: Frame.new(init, dest, @op_request_arc_termination)
+
+  def encode(init, dest, :terminate_arc), do: Frame.new(init, dest, @op_terminate_arc)
+
+  def encode(init, dest, {:feature_abort, orig_op, reason}) do
+    with :ok <- validate_byte(orig_op, :invalid_opcode),
+         {:ok, r} <- encode_abort_reason(reason) do
+      Frame.new(init, dest, @op_feature_abort, <<orig_op, r>>)
+    end
   end
 
   def encode(init, dest, {:set_osd_name, name}) when is_binary(name) do
-    clipped = binary_part(name, 0, min(byte_size(name), 14))
-    Frame.new(init, dest, @op_set_osd_name, clipped)
+    Frame.new(init, dest, @op_set_osd_name, sanitize_osd_name(name))
   end
+
+  def encode(_init, _dest, {:set_osd_name, other}), do: {:error, {:invalid_osd_name, other}}
 
   def encode(init, dest, {:set_menu_language, <<_, _, _>> = lang}) do
     Frame.new(init, dest, @op_set_menu_language, lang)
   end
+
+  def encode(_init, _dest, {:set_menu_language, other}),
+    do: {:error, {:invalid_menu_language, other}}
 
   def encode(init, dest, {:user_control_pressed, key}) do
     with {:ok, code} <- UIKey.encode(key) do
@@ -199,8 +293,9 @@ defmodule Cadence.Message do
   end
 
   def encode(init, dest, {:system_audio_mode_request, phys}) do
-    pa = Address.encode_physical(phys)
-    Frame.new(init, dest, @op_system_audio_mode_request, <<pa::big-unsigned-16>>)
+    with {:ok, pa} <- Address.encode_physical(phys) do
+      Frame.new(init, dest, @op_system_audio_mode_request, <<pa::big-unsigned-16>>)
+    end
   end
 
   def encode(init, dest, {:set_system_audio_mode, on?}) when is_boolean(on?) do
@@ -217,37 +312,57 @@ defmodule Cadence.Message do
     Frame.new(init, dest, @op_report_audio_status, <<b>>)
   end
 
-  def encode(init, dest, {:routing_change, old_phys, new_phys}) do
-    old_pa = Address.encode_physical(old_phys)
-    new_pa = Address.encode_physical(new_phys)
+  def encode(init, dest, {:report_audio_status, {:unknown, vol}, muted?})
+      when is_integer(vol) and vol in 101..127 and is_boolean(muted?) do
+    b = (if(muted?, do: 0x80, else: 0x00) ||| vol) &&& 0xFF
+    Frame.new(init, dest, @op_report_audio_status, <<b>>)
+  end
 
-    Frame.new(
-      init,
-      dest,
-      @op_routing_change,
-      <<old_pa::big-unsigned-16, new_pa::big-unsigned-16>>
-    )
+  def encode(_init, _dest, {:report_audio_status, vol, muted?}) do
+    {:error, {:invalid_audio_status, {vol, muted?}}}
+  end
+
+  def encode(init, dest, {:routing_change, old_phys, new_phys}) do
+    with {:ok, old_pa} <- Address.encode_physical(old_phys),
+         {:ok, new_pa} <- Address.encode_physical(new_phys) do
+      Frame.new(
+        init,
+        dest,
+        @op_routing_change,
+        <<old_pa::big-unsigned-16, new_pa::big-unsigned-16>>
+      )
+    end
+  end
+
+  def encode(init, dest, {:routing_information, phys}) do
+    with {:ok, pa} <- Address.encode_physical(phys) do
+      Frame.new(init, dest, @op_routing_information, <<pa::big-unsigned-16>>)
+    end
   end
 
   def encode(init, dest, {:active_source, phys}) do
-    pa = Address.encode_physical(phys)
-    Frame.new(init, dest, @op_active_source, <<pa::big-unsigned-16>>)
+    with {:ok, pa} <- Address.encode_physical(phys) do
+      Frame.new(init, dest, @op_active_source, <<pa::big-unsigned-16>>)
+    end
   end
 
   def encode(init, dest, {:inactive_source, phys}) do
-    pa = Address.encode_physical(phys)
-    Frame.new(init, dest, @op_inactive_source, <<pa::big-unsigned-16>>)
+    with {:ok, pa} <- Address.encode_physical(phys) do
+      Frame.new(init, dest, @op_inactive_source, <<pa::big-unsigned-16>>)
+    end
   end
 
   def encode(init, dest, {:set_stream_path, phys}) do
-    pa = Address.encode_physical(phys)
-    Frame.new(init, dest, @op_set_stream_path, <<pa::big-unsigned-16>>)
+    with {:ok, pa} <- Address.encode_physical(phys) do
+      Frame.new(init, dest, @op_set_stream_path, <<pa::big-unsigned-16>>)
+    end
   end
 
   def encode(init, dest, {:report_physical_address, phys, dev_type}) do
-    pa = Address.encode_physical(phys)
-    dt = if is_integer(dev_type), do: dev_type, else: Map.get(@device_type_to_byte, dev_type, 4)
-    Frame.new(init, dest, @op_report_physical_address, <<pa::big-unsigned-16, dt::unsigned-8>>)
+    with {:ok, pa} <- Address.encode_physical(phys),
+         {:ok, dt} <- encode_device_type(dev_type) do
+      Frame.new(init, dest, @op_report_physical_address, <<pa::big-unsigned-16, dt::unsigned-8>>)
+    end
   end
 
   def encode(init, dest, {:device_vendor_id, oui})
@@ -255,18 +370,21 @@ defmodule Cadence.Message do
     Frame.new(init, dest, @op_device_vendor_id, <<oui::big-unsigned-24>>)
   end
 
+  def encode(_init, _dest, {:device_vendor_id, other}), do: {:error, {:invalid_vendor_id, other}}
+
   def encode(init, dest, {:report_power_status, status}) do
-    b = if is_integer(status), do: status, else: Map.get(@power_to_byte, status, 0)
-    Frame.new(init, dest, @op_report_power_status, <<b>>)
+    with {:ok, b} <- encode_power_status(status) do
+      Frame.new(init, dest, @op_report_power_status, <<b>>)
+    end
   end
 
   def encode(init, dest, {:cec_version, ver}) do
-    b = if is_integer(ver), do: ver, else: Map.get(@version_to_byte, ver, 0x06)
-    Frame.new(init, dest, @op_cec_version, <<b>>)
+    with {:ok, b} <- encode_cec_version(ver) do
+      Frame.new(init, dest, @op_cec_version, <<b>>)
+    end
   end
 
-  def encode(init, dest, {:raw, opcode, operands})
-      when is_integer(opcode) and is_binary(operands) do
+  def encode(init, dest, {:raw, opcode, operands}) do
     Frame.new(init, dest, opcode, operands)
   end
 
@@ -276,23 +394,47 @@ defmodule Cadence.Message do
   Decodes a `%Cadence.Frame{}` into a high-level symbolic CEC message term.
   """
   @spec decode(Frame.t()) :: t()
-  def decode(%Frame{opcode: nil}), do: :poll
-  def decode(%Frame{opcode: @op_image_view_on}), do: :image_view_on
-  def decode(%Frame{opcode: @op_text_view_on}), do: :text_view_on
-  def decode(%Frame{opcode: @op_standby}), do: :standby
-  def decode(%Frame{opcode: @op_user_control_released}), do: :user_control_released
-  def decode(%Frame{opcode: @op_give_osd_name}), do: :give_osd_name
-  def decode(%Frame{opcode: @op_give_audio_status}), do: :give_audio_status
+  def decode(%Frame{opcode: nil, operands: <<>>}), do: :poll
+  def decode(%Frame{opcode: @op_image_view_on, operands: <<>>}), do: :image_view_on
+  def decode(%Frame{opcode: @op_text_view_on, operands: <<>>}), do: :text_view_on
+  def decode(%Frame{opcode: @op_standby, operands: <<>>}), do: :standby
 
-  def decode(%Frame{opcode: @op_give_system_audio_mode_status}),
+  def decode(%Frame{opcode: @op_user_control_released, operands: <<>>}),
+    do: :user_control_released
+
+  def decode(%Frame{opcode: @op_give_osd_name, operands: <<>>}), do: :give_osd_name
+  def decode(%Frame{opcode: @op_give_audio_status, operands: <<>>}), do: :give_audio_status
+
+  def decode(%Frame{opcode: @op_give_system_audio_mode_status, operands: <<>>}),
     do: :give_system_audio_mode_status
 
-  def decode(%Frame{opcode: @op_give_physical_address}), do: :give_physical_address
-  def decode(%Frame{opcode: @op_request_active_source}), do: :request_active_source
-  def decode(%Frame{opcode: @op_give_device_vendor_id}), do: :give_device_vendor_id
-  def decode(%Frame{opcode: @op_give_device_power_status}), do: :give_device_power_status
-  def decode(%Frame{opcode: @op_get_menu_language}), do: :get_menu_language
-  def decode(%Frame{opcode: @op_get_cec_version}), do: :get_cec_version
+  def decode(%Frame{opcode: @op_give_physical_address, operands: <<>>}),
+    do: :give_physical_address
+
+  def decode(%Frame{opcode: @op_request_active_source, operands: <<>>}),
+    do: :request_active_source
+
+  def decode(%Frame{opcode: @op_give_device_vendor_id, operands: <<>>}),
+    do: :give_device_vendor_id
+
+  def decode(%Frame{opcode: @op_give_device_power_status, operands: <<>>}),
+    do: :give_device_power_status
+
+  def decode(%Frame{opcode: @op_get_menu_language, operands: <<>>}), do: :get_menu_language
+  def decode(%Frame{opcode: @op_get_cec_version, operands: <<>>}), do: :get_cec_version
+  def decode(%Frame{opcode: @op_initiate_arc, operands: <<>>}), do: :initiate_arc
+  def decode(%Frame{opcode: @op_report_arc_initiated, operands: <<>>}), do: :report_arc_initiated
+
+  def decode(%Frame{opcode: @op_report_arc_terminated, operands: <<>>}),
+    do: :report_arc_terminated
+
+  def decode(%Frame{opcode: @op_request_arc_initiation, operands: <<>>}),
+    do: :request_arc_initiation
+
+  def decode(%Frame{opcode: @op_request_arc_termination, operands: <<>>}),
+    do: :request_arc_termination
+
+  def decode(%Frame{opcode: @op_terminate_arc, operands: <<>>}), do: :terminate_arc
 
   def decode(%Frame{
         opcode: @op_feature_abort,
@@ -333,7 +475,10 @@ defmodule Cadence.Message do
   end
 
   def decode(%Frame{opcode: @op_report_audio_status, operands: <<b::unsigned-8, _::binary>>}) do
-    {:report_audio_status, b &&& 0x7F, (b &&& 0x80) != 0}
+    muted? = (b &&& 0x80) != 0
+    raw_vol = b &&& 0x7F
+    vol = if raw_vol <= 100, do: raw_vol, else: {:unknown, raw_vol}
+    {:report_audio_status, vol, muted?}
   end
 
   def decode(%Frame{
@@ -341,6 +486,13 @@ defmodule Cadence.Message do
         operands: <<old_pa::big-unsigned-16, new_pa::big-unsigned-16, _::binary>>
       }) do
     {:routing_change, Address.decode_physical(old_pa), Address.decode_physical(new_pa)}
+  end
+
+  def decode(%Frame{
+        opcode: @op_routing_information,
+        operands: <<pa::big-unsigned-16, _::binary>>
+      }) do
+    {:routing_information, Address.decode_physical(pa)}
   end
 
   def decode(%Frame{opcode: @op_active_source, operands: <<pa::big-unsigned-16, _::binary>>}) do
@@ -377,4 +529,40 @@ defmodule Cadence.Message do
   def decode(%Frame{opcode: opcode, operands: operands}) do
     {:raw, opcode, operands}
   end
+
+  defp validate_byte(val, _tag) when is_integer(val) and val in 0..255, do: :ok
+  defp validate_byte(val, tag), do: {:error, {tag, val}}
+
+  defp encode_cec_version(ver) when is_integer(ver) and ver in 0..255, do: {:ok, ver}
+
+  defp encode_cec_version(ver) when is_atom(ver) do
+    case Map.fetch(@version_to_byte, ver) do
+      {:ok, b} -> {:ok, b}
+      :error -> {:error, {:invalid_cec_version, ver}}
+    end
+  end
+
+  defp encode_cec_version(other), do: {:error, {:invalid_cec_version, other}}
+
+  defp encode_device_type(dt) when is_integer(dt) and dt in 0..255, do: {:ok, dt}
+
+  defp encode_device_type(dt) when is_atom(dt) do
+    case Map.fetch(@device_type_to_byte, dt) do
+      {:ok, b} -> {:ok, b}
+      :error -> {:error, {:invalid_device_type, dt}}
+    end
+  end
+
+  defp encode_device_type(other), do: {:error, {:invalid_device_type, other}}
+
+  defp encode_abort_reason(r) when is_integer(r) and r in 0..255, do: {:ok, r}
+
+  defp encode_abort_reason(r) when is_atom(r) do
+    case Map.fetch(@abort_to_byte, r) do
+      {:ok, b} -> {:ok, b}
+      :error -> {:error, {:invalid_abort_reason, r}}
+    end
+  end
+
+  defp encode_abort_reason(other), do: {:error, {:invalid_abort_reason, other}}
 end

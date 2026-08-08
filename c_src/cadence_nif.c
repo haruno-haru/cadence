@@ -18,16 +18,33 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <time.h>
 #include <unistd.h>
+
+#define CADENCE_MAX_RECEIVE_TIMEOUT_MS 60000U
 
 typedef struct {
     ErlNifMutex *lock;
     ErlNifMutex *rx_lock;
     ErlNifMutex *dq_lock;
+    ErlNifCond *watch_cond;
+
     int fd;
+    int wakeup_fd;
+    int watch_wake_fd;
     int closed;
-    int selected;
+    int active_ops;
+
+    int watching;
+    int watch_armed;
+    int watch_stop;
+    ErlNifPid watch_pid;
+    ErlNifMonitor watch_mon;
+    int has_watch_mon;
+    ErlNifTid watch_tid;
+    int has_watch_tid;
 } cadence_adap_t;
 
 static ErlNifResourceType *ADAP_RES_TYPE = NULL;
@@ -36,7 +53,10 @@ static ERL_NIF_TERM ATOM_OK;
 static ERL_NIF_TERM ATOM_ERROR;
 static ERL_NIF_TERM ATOM_NIL;
 static ERL_NIF_TERM ATOM_CLOSED;
-static ERL_NIF_TERM ATOM_READ_TAG;
+static ERL_NIF_TERM ATOM_CADENCE_READY;
+static ERL_NIF_TERM ATOM_RX;
+static ERL_NIF_TERM ATOM_EVENT;
+static ERL_NIF_TERM ATOM_HUP;
 static ERL_NIF_TERM ATOM_STATE_CHANGE;
 static ERL_NIF_TERM ATOM_LOST_MSGS;
 static ERL_NIF_TERM ATOM_PIN_CEC_LOW;
@@ -55,6 +75,35 @@ static int cec_ioctl(int fd, unsigned long req, void *arg) {
         ret = ioctl(fd, req, arg);
     } while (ret == -1 && errno == EINTR);
     return ret;
+}
+
+static void signal_eventfd(int efd) {
+    if (efd < 0) return;
+    uint64_t one = 1;
+    ssize_t r;
+    do {
+        r = write(efd, &one, sizeof(one));
+    } while (r == -1 && errno == EINTR);
+    (void)r;
+}
+
+static void drain_eventfd(int efd) {
+    if (efd < 0) return;
+    uint64_t val = 0;
+    for (;;) {
+        ssize_t r = read(efd, &val, sizeof(val));
+        if (r > 0) continue;
+        if (r == -1 && errno == EINTR) continue;
+        break;
+    }
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000LL + (int64_t)(ts.tv_nsec / 1000000LL);
 }
 
 static ERL_NIF_TERM errno_to_term(ErlNifEnv *env, int err) {
@@ -117,17 +166,61 @@ static ERL_NIF_TERM make_u8_list(ErlNifEnv *env, const uint8_t *arr, uint32_t co
     return list;
 }
 
-static void adap_res_stop(ErlNifEnv *env, void *obj, ErlNifEvent event, int is_direct_call) {
-    (void)env;
-    (void)is_direct_call;
-    cadence_adap_t *adap = (cadence_adap_t *)obj;
+static int acquire_fd(cadence_adap_t *adap, int *fd_out, int *wakeup_fd_out) {
     enif_mutex_lock(adap->lock);
-    adap->selected = 0;
-    if (adap->fd == (int)event && adap->fd >= 0) {
-        close(adap->fd);
+    if (adap->closed || adap->fd < 0) {
+        enif_mutex_unlock(adap->lock);
+        return 0;
+    }
+    adap->active_ops++;
+    *fd_out = adap->fd;
+    if (wakeup_fd_out) {
+        *wakeup_fd_out = adap->wakeup_fd;
+    }
+    enif_mutex_unlock(adap->lock);
+    return 1;
+}
+
+static void release_fd(cadence_adap_t *adap) {
+    int fd_to_close = -1;
+    enif_mutex_lock(adap->lock);
+    if (adap->active_ops > 0) {
+        adap->active_ops--;
+    }
+    if (adap->closed && adap->active_ops == 0 && adap->fd >= 0) {
+        fd_to_close = adap->fd;
         adap->fd = -1;
     }
     enif_mutex_unlock(adap->lock);
+    if (fd_to_close >= 0) {
+        close(fd_to_close);
+    }
+}
+
+static void adap_res_down(ErlNifEnv *env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon) {
+    (void)env;
+    (void)pid;
+    cadence_adap_t *adap = (cadence_adap_t *)obj;
+    int fd_to_close = -1;
+
+    enif_mutex_lock(adap->lock);
+    if (adap->has_watch_mon && enif_compare_monitors(mon, &adap->watch_mon) == 0) {
+        adap->has_watch_mon = 0;
+        adap->closed = 1;
+        adap->watch_stop = 1;
+        adap->watch_armed = 0;
+        if (adap->active_ops == 0 && adap->fd >= 0) {
+            fd_to_close = adap->fd;
+            adap->fd = -1;
+        }
+        enif_cond_broadcast(adap->watch_cond);
+        signal_eventfd(adap->wakeup_fd);
+    }
+    enif_mutex_unlock(adap->lock);
+
+    if (fd_to_close >= 0) {
+        close(fd_to_close);
+    }
 }
 
 static void adap_res_dtor(ErlNifEnv *env, void *obj) {
@@ -135,12 +228,27 @@ static void adap_res_dtor(ErlNifEnv *env, void *obj) {
     cadence_adap_t *adap = (cadence_adap_t *)obj;
     if (adap->lock) {
         enif_mutex_lock(adap->lock);
+        adap->closed = 1;
+        adap->watch_stop = 1;
         if (adap->fd >= 0) {
             close(adap->fd);
             adap->fd = -1;
         }
-        adap->closed = 1;
+        if (adap->wakeup_fd >= 0) {
+            close(adap->wakeup_fd);
+            adap->wakeup_fd = -1;
+        }
+        if (adap->watch_wake_fd >= 0) {
+            close(adap->watch_wake_fd);
+            adap->watch_wake_fd = -1;
+        }
         enif_mutex_unlock(adap->lock);
+    }
+    if (adap->watch_cond) {
+        enif_cond_destroy(adap->watch_cond);
+        adap->watch_cond = NULL;
+    }
+    if (adap->lock) {
         enif_mutex_destroy(adap->lock);
         adap->lock = NULL;
     }
@@ -154,13 +262,106 @@ static void adap_res_dtor(ErlNifEnv *env, void *obj) {
     }
 }
 
-static int get_open_fd(cadence_adap_t *adap, int *fd_out) {
+static void *watcher_thread_main(void *arg) {
+    cadence_adap_t *adap = (cadence_adap_t *)arg;
+    ErlNifEnv *msg_env = enif_alloc_env();
+    if (!msg_env) {
+        enif_mutex_lock(adap->lock);
+        adap->watching = 0;
+        enif_cond_broadcast(adap->watch_cond);
+        enif_mutex_unlock(adap->lock);
+        enif_release_resource(adap);
+        return NULL;
+    }
+
+    for (;;) {
+        int fd = -1;
+        int wakeup_fd = -1;
+        int watch_wake_fd = -1;
+
+        enif_mutex_lock(adap->lock);
+        while (!adap->watch_stop && !adap->closed && !adap->watch_armed) {
+            enif_cond_wait(adap->watch_cond, adap->lock);
+        }
+        if (adap->watch_stop || adap->closed || adap->fd < 0) {
+            enif_mutex_unlock(adap->lock);
+            break;
+        }
+        adap->active_ops++;
+        fd = adap->fd;
+        wakeup_fd = adap->wakeup_fd;
+        watch_wake_fd = adap->watch_wake_fd;
+        enif_mutex_unlock(adap->lock);
+
+        struct pollfd pfds[3] = {
+            { .fd = fd, .events = POLLIN | POLLPRI, .revents = 0 },
+            { .fd = wakeup_fd, .events = POLLIN, .revents = 0 },
+            { .fd = watch_wake_fd, .events = POLLIN, .revents = 0 }
+        };
+
+        int pret;
+        do {
+            pret = poll(pfds, 3, -1);
+        } while (pret == -1 && errno == EINTR);
+
+        release_fd(adap);
+
+        if (pret < 0) {
+            break;
+        }
+        if ((pfds[1].revents & POLLIN) || (pfds[2].revents & POLLIN)) {
+            break;
+        }
+
+        short rev = pfds[0].revents;
+        if (rev & (POLLIN | POLLPRI | POLLERR | POLLHUP | POLLNVAL)) {
+            ErlNifPid target_pid;
+            int should_send = 0;
+
+            enif_mutex_lock(adap->lock);
+            if (!adap->watch_stop && !adap->closed) {
+                adap->watch_armed = 0;
+                target_pid = adap->watch_pid;
+                should_send = 1;
+            }
+            enif_mutex_unlock(adap->lock);
+
+            if (should_send) {
+                ERL_NIF_TERM flags = enif_make_list(msg_env, 0);
+                if (rev & (POLLERR | POLLHUP | POLLNVAL)) {
+                    flags = enif_make_list_cell(msg_env, ATOM_HUP, flags);
+                }
+                if (rev & POLLPRI) {
+                    flags = enif_make_list_cell(msg_env, ATOM_EVENT, flags);
+                }
+                if (rev & POLLIN) {
+                    flags = enif_make_list_cell(msg_env, ATOM_RX, flags);
+                }
+                ERL_NIF_TERM adap_term = enif_make_resource(msg_env, adap);
+                ERL_NIF_TERM msg =
+                    enif_make_tuple3(msg_env, ATOM_CADENCE_READY, adap_term, flags);
+                int sent = enif_send(NULL, &target_pid, msg_env, msg);
+                enif_clear_env(msg_env);
+                if (!sent) {
+                    break;
+                }
+            }
+
+            if (rev & POLLNVAL) {
+                break;
+            }
+        }
+    }
+
     enif_mutex_lock(adap->lock);
-    int fd = adap->closed ? -1 : adap->fd;
+    adap->watch_stop = 1;
+    adap->watch_armed = 0;
+    enif_cond_broadcast(adap->watch_cond);
     enif_mutex_unlock(adap->lock);
-    if (fd < 0) return 0;
-    *fd_out = fd;
-    return 1;
+
+    enif_free_env(msg_env);
+    enif_release_resource(adap);
+    return NULL;
 }
 
 static ERL_NIF_TERM encode_caps(ErlNifEnv *env, const struct cec_caps *caps) {
@@ -225,7 +426,8 @@ static ERL_NIF_TERM nif_adapter_open(ErlNifEnv *env, int argc, const ERL_NIF_TER
         !enif_get_uint(env, argv[1], &mode)) {
         return enif_make_badarg(env);
     }
-    if (path_bin.size == 0 || path_bin.size > 4095) {
+    if (path_bin.size == 0 || path_bin.size > 4095 ||
+        memchr(path_bin.data, '\0', path_bin.size) != NULL) {
         return make_error_atom(env, "einval");
     }
 
@@ -255,24 +457,49 @@ static ERL_NIF_TERM nif_adapter_open(ErlNifEnv *env, int argc, const ERL_NIF_TER
         }
     }
 
+    int wakeup_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (wakeup_fd < 0) {
+        int err = errno;
+        close(fd);
+        return make_error_errno(env, err);
+    }
+
+    int watch_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (watch_wake_fd < 0) {
+        int err = errno;
+        close(wakeup_fd);
+        close(fd);
+        return make_error_errno(env, err);
+    }
+
     cadence_adap_t *adap = enif_alloc_resource(ADAP_RES_TYPE, sizeof(cadence_adap_t));
     if (!adap) {
+        close(watch_wake_fd);
+        close(wakeup_fd);
         close(fd);
         return make_error_atom(env, "enomem");
     }
     memset(adap, 0, sizeof(*adap));
     adap->fd = -1;
+    adap->wakeup_fd = -1;
+    adap->watch_wake_fd = -1;
     adap->lock = enif_mutex_create("cadence_adap");
     adap->rx_lock = enif_mutex_create("cadence_adap_rx");
     adap->dq_lock = enif_mutex_create("cadence_adap_dq");
-    if (!adap->lock || !adap->rx_lock || !adap->dq_lock) {
+    adap->watch_cond = enif_cond_create("cadence_adap_watch");
+    if (!adap->lock || !adap->rx_lock || !adap->dq_lock || !adap->watch_cond) {
         enif_release_resource(adap);
+        close(watch_wake_fd);
+        close(wakeup_fd);
         close(fd);
         return make_error_atom(env, "enomem");
     }
+
     adap->fd = fd;
+    adap->wakeup_fd = wakeup_fd;
+    adap->watch_wake_fd = watch_wake_fd;
     adap->closed = 0;
-    adap->selected = 0;
+    adap->active_ops = 0;
 
     ERL_NIF_TERM adap_term = enif_make_resource(env, adap);
     enif_release_resource(adap);
@@ -286,35 +513,50 @@ static ERL_NIF_TERM nif_adapter_close(ErlNifEnv *env, int argc, const ERL_NIF_TE
         return enif_make_badarg(env);
     }
 
-    int fd_to_stop = -1;
-    int was_selected = 0;
+    int fd_to_close = -1;
+    int should_join = 0;
+    int should_demonitor = 0;
+    ErlNifTid tid_to_join;
+    ErlNifMonitor mon_to_remove;
 
     enif_mutex_lock(adap->lock);
-    if (!adap->closed && adap->fd >= 0) {
-        adap->closed = 1;
-        fd_to_stop = adap->fd;
-        was_selected = adap->selected;
-        if (!was_selected) {
-            adap->fd = -1;
-        }
+    adap->closed = 1;
+    adap->watch_stop = 1;
+    adap->watch_armed = 0;
+    if (adap->has_watch_mon) {
+        mon_to_remove = adap->watch_mon;
+        adap->has_watch_mon = 0;
+        should_demonitor = 1;
     }
+    if (adap->has_watch_tid) {
+        tid_to_join = adap->watch_tid;
+        adap->has_watch_tid = 0;
+        should_join = 1;
+    }
+    if (adap->active_ops == 0 && adap->fd >= 0) {
+        fd_to_close = adap->fd;
+        adap->fd = -1;
+    }
+    enif_cond_broadcast(adap->watch_cond);
+    signal_eventfd(adap->wakeup_fd);
     enif_mutex_unlock(adap->lock);
 
-    if (fd_to_stop >= 0) {
-        if (was_selected) {
-            int sret = enif_select(env, (ErlNifEvent)fd_to_stop, ERL_NIF_SELECT_STOP, adap, NULL, ATOM_OK);
-            if (!(sret & (ERL_NIF_SELECT_STOP_CALLED | ERL_NIF_SELECT_STOP_SCHEDULED))) {
-                enif_mutex_lock(adap->lock);
-                if (adap->fd == fd_to_stop) {
-                    close(adap->fd);
-                    adap->fd = -1;
-                    adap->selected = 0;
-                }
-                enif_mutex_unlock(adap->lock);
-            }
-        } else {
-            close(fd_to_stop);
+    if (should_demonitor) {
+        enif_demonitor_process(env, adap, &mon_to_remove);
+    }
+    if (should_join) {
+        enif_thread_join(tid_to_join, NULL);
+        enif_mutex_lock(adap->lock);
+        adap->watching = 0;
+        if (fd_to_close < 0 && adap->active_ops == 0 && adap->fd >= 0) {
+            fd_to_close = adap->fd;
+            adap->fd = -1;
         }
+        enif_cond_broadcast(adap->watch_cond);
+        enif_mutex_unlock(adap->lock);
+    }
+    if (fd_to_close >= 0) {
+        close(fd_to_close);
     }
     return ATOM_OK;
 }
@@ -325,12 +567,16 @@ static ERL_NIF_TERM nif_adapter_caps(ErlNifEnv *env, int argc, const ERL_NIF_TER
     if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct cec_caps caps;
     memset(&caps, 0, sizeof(caps));
-    if (cec_ioctl(fd, CEC_ADAP_G_CAPS, &caps) != 0) {
-        return make_error_errno(env, errno);
+    int rc = cec_ioctl(fd, CEC_ADAP_G_CAPS, &caps);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     return enif_make_tuple2(env, ATOM_OK, encode_caps(env, &caps));
 }
@@ -341,11 +587,15 @@ static ERL_NIF_TERM nif_adapter_get_mode(ErlNifEnv *env, int argc, const ERL_NIF
     if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     uint32_t mode = 0;
-    if (cec_ioctl(fd, CEC_G_MODE, &mode) != 0) {
-        return make_error_errno(env, errno);
+    int rc = cec_ioctl(fd, CEC_G_MODE, &mode);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     return enif_make_tuple2(env, ATOM_OK, enif_make_uint(env, mode));
 }
@@ -359,11 +609,17 @@ static ERL_NIF_TERM nif_adapter_set_mode(ErlNifEnv *env, int argc, const ERL_NIF
         !enif_get_uint(env, argv[1], &mode)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     uint32_t m = mode;
-    if (cec_ioctl(fd, CEC_S_MODE, &m) != 0) {
-        return make_error_errno(env, errno);
+    enif_mutex_lock(adap->rx_lock);
+    int rc = cec_ioctl(fd, CEC_S_MODE, &m);
+    int err = errno;
+    enif_mutex_unlock(adap->rx_lock);
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     return ATOM_OK;
 }
@@ -374,11 +630,15 @@ static ERL_NIF_TERM nif_adapter_get_phys_addr(ErlNifEnv *env, int argc, const ER
     if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     uint16_t pa = CEC_PHYS_ADDR_INVALID;
-    if (cec_ioctl(fd, CEC_ADAP_G_PHYS_ADDR, &pa) != 0) {
-        return make_error_errno(env, errno);
+    int rc = cec_ioctl(fd, CEC_ADAP_G_PHYS_ADDR, &pa);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     return enif_make_tuple2(env, ATOM_OK, enif_make_uint(env, pa));
 }
@@ -389,15 +649,21 @@ static ERL_NIF_TERM nif_adapter_set_phys_addr(ErlNifEnv *env, int argc, const ER
     int fd;
     if (argc != 2 ||
         !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap) ||
-        !enif_get_uint(env, argv[1], &pa) ||
-        pa > 0xFFFF) {
+        !enif_get_uint(env, argv[1], &pa)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (pa > 0xFFFFU) {
+        return make_error_atom(env, "einval");
+    }
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     uint16_t pa16 = (uint16_t)pa;
-    if (cec_ioctl(fd, CEC_ADAP_S_PHYS_ADDR, &pa16) != 0) {
-        return make_error_errno(env, errno);
+    int rc = cec_ioctl(fd, CEC_ADAP_S_PHYS_ADDR, &pa16);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     return ATOM_OK;
 }
@@ -408,12 +674,16 @@ static ERL_NIF_TERM nif_adapter_get_log_addrs(ErlNifEnv *env, int argc, const ER
     if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct cec_log_addrs la;
     memset(&la, 0, sizeof(la));
-    if (cec_ioctl(fd, CEC_ADAP_G_LOG_ADDRS, &la) != 0) {
-        return make_error_errno(env, errno);
+    int rc = cec_ioctl(fd, CEC_ADAP_G_LOG_ADDRS, &la);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     return enif_make_tuple2(env, ATOM_OK, encode_log_addrs(env, &la));
 }
@@ -435,11 +705,12 @@ static ERL_NIF_TERM nif_adapter_set_log_addrs(ErlNifEnv *env, int argc, const ER
         !enif_get_uint(env, argv[2], &vendor_id) ||
         !enif_get_uint(env, argv[3], &flags) ||
         !enif_inspect_iolist_as_binary(env, argv[4], &osd_bin) ||
-        !enif_get_list_length(env, argv[5], &n_entries) ||
-        n_entries > CEC_MAX_LOG_ADDRS) {
+        !enif_get_list_length(env, argv[5], &n_entries)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (cec_version > 0xFFU || vendor_id > 0xFFFFFFU || n_entries > CEC_MAX_LOG_ADDRS) {
+        return make_error_atom(env, "einval");
+    }
 
     struct cec_log_addrs la;
     memset(&la, 0, sizeof(la));
@@ -467,6 +738,9 @@ static ERL_NIF_TERM nif_adapter_set_log_addrs(ErlNifEnv *env, int argc, const ER
             !enif_get_uint(env, elems[2], &adt)) {
             return enif_make_badarg(env);
         }
+        if (pdt > 0xFFU || lat > 0xFFU || adt > 0xFFU) {
+            return make_error_atom(env, "einval");
+        }
         la.primary_device_type[i] = (uint8_t)pdt;
         la.log_addr_type[i] = (uint8_t)lat;
         la.all_device_types[i] = (uint8_t)adt;
@@ -474,8 +748,14 @@ static ERL_NIF_TERM nif_adapter_set_log_addrs(ErlNifEnv *env, int argc, const ER
         cur = tail;
     }
 
-    if (cec_ioctl(fd, CEC_ADAP_S_LOG_ADDRS, &la) != 0) {
-        return make_error_errno(env, errno);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+
+    int rc = cec_ioctl(fd, CEC_ADAP_S_LOG_ADDRS, &la);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     return enif_make_tuple2(env, ATOM_OK, encode_log_addrs(env, &la));
 }
@@ -486,13 +766,17 @@ static ERL_NIF_TERM nif_adapter_get_connector_info(ErlNifEnv *env, int argc, con
     if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
         return enif_make_badarg(env);
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
 #ifdef CEC_ADAP_G_CONNECTOR_INFO
     struct cec_connector_info ci;
     memset(&ci, 0, sizeof(ci));
-    if (cec_ioctl(fd, CEC_ADAP_G_CONNECTOR_INFO, &ci) != 0) {
-        return make_error_errno(env, errno);
+    int rc = cec_ioctl(fd, CEC_ADAP_G_CONNECTOR_INFO, &ci);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
     if (ci.type == CEC_CONNECTOR_TYPE_DRM) {
         ERL_NIF_TERM keys[3] = {
@@ -515,6 +799,7 @@ static ERL_NIF_TERM nif_adapter_get_connector_info(ErlNifEnv *env, int argc, con
     enif_make_map_from_arrays(env, keys, vals, 1, &map);
     return enif_make_tuple2(env, ATOM_OK, map);
 #else
+    release_fd(adap);
     return make_error_atom(env, "eopnotsupp");
 #endif
 }
@@ -533,10 +818,10 @@ static ERL_NIF_TERM nif_adapter_transmit(ErlNifEnv *env, int argc, const ERL_NIF
         !enif_get_uint(env, argv[4], &flags)) {
         return enif_make_badarg(env);
     }
-    if (msg_bin.size == 0 || msg_bin.size > CEC_MAX_MSG_SIZE) {
+    if (msg_bin.size == 0 || msg_bin.size > CEC_MAX_MSG_SIZE || reply_opcode > 0xFFU) {
         return make_error_atom(env, "einval");
     }
-    if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    if (!acquire_fd(adap, &fd, NULL)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
 
     struct cec_msg msg;
     memset(&msg, 0, sizeof(msg));
@@ -546,12 +831,17 @@ static ERL_NIF_TERM nif_adapter_transmit(ErlNifEnv *env, int argc, const ERL_NIF
     msg.timeout = timeout_ms;
     msg.flags = flags;
 
-    if (cec_ioctl(fd, CEC_TRANSMIT, &msg) != 0) {
-        return make_error_errno(env, errno);
+    int rc = cec_ioctl(fd, CEC_TRANSMIT, &msg);
+    int err = errno;
+    release_fd(adap);
+
+    if (rc != 0) {
+        return make_error_errno(env, err);
     }
 
     ERL_NIF_TERM reply_term = ATOM_NIL;
-    if (msg.rx_status != 0 && msg.len > 0 && msg.len <= CEC_MAX_MSG_SIZE) {
+    if ((msg.rx_status & (CEC_RX_STATUS_OK | CEC_RX_STATUS_FEATURE_ABORT)) != 0 &&
+        msg.len > 0 && msg.len <= CEC_MAX_MSG_SIZE) {
         reply_term = make_binary_from_bytes(env, msg.msg, msg.len);
     }
 
@@ -587,57 +877,129 @@ static ERL_NIF_TERM nif_adapter_transmit(ErlNifEnv *env, int argc, const ERL_NIF
 static ERL_NIF_TERM nif_adapter_receive(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     cadence_adap_t *adap;
     unsigned int timeout_ms;
-    int fd;
+    int fd, wakeup_fd;
 
     if (argc != 2 ||
         !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap) ||
         !enif_get_uint(env, argv[1], &timeout_ms)) {
         return enif_make_badarg(env);
     }
-
-    if (timeout_ms > 0) {
-        if (!get_open_fd(adap, &fd)) return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
-        int poll_ms = timeout_ms > (unsigned int)INT_MAX ? INT_MAX : (int)timeout_ms;
-        struct pollfd wpfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int wret;
-        do {
-            wret = poll(&wpfd, 1, poll_ms);
-        } while (wret == -1 && errno == EINTR);
-        if (wret < 0) return make_error_errno(env, errno);
-        if (wret == 0) return make_error_errno(env, ETIMEDOUT);
-        if ((wpfd.revents & (POLLERR | POLLHUP | POLLNVAL)) && !(wpfd.revents & POLLIN)) {
-            return make_error_errno(env, ENODEV);
-        }
+    if (timeout_ms > CADENCE_MAX_RECEIVE_TIMEOUT_MS) {
+        return make_error_atom(env, "einval");
     }
-
-    struct cec_msg msg;
-    memset(&msg, 0, sizeof(msg));
-
-    enif_mutex_lock(adap->rx_lock);
-    if (!get_open_fd(adap, &fd)) {
-        enif_mutex_unlock(adap->rx_lock);
+    if (!acquire_fd(adap, &fd, &wakeup_fd)) {
         return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
-    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-    int pret;
-    do {
-        pret = poll(&pfd, 1, 0);
-    } while (pret == -1 && errno == EINTR);
-    if (pret < 0) {
+
+    int64_t deadline_ms = timeout_ms > 0 ? monotonic_ms() + (int64_t)timeout_ms : 0;
+    struct cec_msg msg;
+
+    for (;;) {
+        if (timeout_ms > 0) {
+            int64_t rem = deadline_ms - monotonic_ms();
+            if (rem <= 0) {
+                release_fd(adap);
+                return make_error_errno(env, ETIMEDOUT);
+            }
+
+            struct pollfd wpfd[2] = {
+                { .fd = fd, .events = POLLIN, .revents = 0 },
+                { .fd = wakeup_fd, .events = POLLIN, .revents = 0 }
+            };
+            int wret = poll(wpfd, 2, (int)rem);
+            if (wret == -1 && errno == EINTR) {
+                continue;
+            }
+            if (wret < 0) {
+                int err = errno;
+                release_fd(adap);
+                return make_error_errno(env, err);
+            }
+            if (wret == 0) {
+                release_fd(adap);
+                return make_error_errno(env, ETIMEDOUT);
+            }
+            if (wpfd[1].revents & POLLIN) {
+                release_fd(adap);
+                return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+            }
+            if ((wpfd[0].revents & (POLLERR | POLLHUP | POLLNVAL)) &&
+                !(wpfd[0].revents & POLLIN)) {
+                release_fd(adap);
+                return make_error_errno(env, ENODEV);
+            }
+        }
+
+        memset(&msg, 0, sizeof(msg));
+        msg.timeout = 1;
+
+        enif_mutex_lock(adap->rx_lock);
+
+        enif_mutex_lock(adap->lock);
+        int is_closed = adap->closed;
+        enif_mutex_unlock(adap->lock);
+        if (is_closed) {
+            enif_mutex_unlock(adap->rx_lock);
+            release_fd(adap);
+            return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+        }
+
+        struct pollfd pfd[2] = {
+            { .fd = fd, .events = POLLIN, .revents = 0 },
+            { .fd = wakeup_fd, .events = POLLIN, .revents = 0 }
+        };
+        int pret;
+        do {
+            pret = poll(pfd, 2, 0);
+        } while (pret == -1 && errno == EINTR);
+
+        if (pret < 0) {
+            int err = errno;
+            enif_mutex_unlock(adap->rx_lock);
+            release_fd(adap);
+            return make_error_errno(env, err);
+        }
+        if (pfd[1].revents & POLLIN) {
+            enif_mutex_unlock(adap->rx_lock);
+            release_fd(adap);
+            return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+        }
+        if (pret == 0 || !(pfd[0].revents & POLLIN)) {
+            enif_mutex_unlock(adap->rx_lock);
+            if (timeout_ms == 0) {
+                release_fd(adap);
+                return make_error_errno(env, EAGAIN);
+            }
+            continue;
+        }
+
+        int rc = cec_ioctl(fd, CEC_RECEIVE, &msg);
         int err = errno;
         enif_mutex_unlock(adap->rx_lock);
-        return make_error_errno(env, err);
+
+        if (rc != 0) {
+            if (timeout_ms == 0 && err == ETIMEDOUT) {
+                release_fd(adap);
+                return make_error_errno(env, EAGAIN);
+            }
+            if ((err == ETIMEDOUT || err == EAGAIN) && timeout_ms > 0) {
+                enif_mutex_lock(adap->lock);
+                int closed_now = adap->closed;
+                enif_mutex_unlock(adap->lock);
+                if (closed_now) {
+                    release_fd(adap);
+                    return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+                }
+                continue;
+            }
+            release_fd(adap);
+            return make_error_errno(env, err);
+        }
+
+        break;
     }
-    if (pret == 0 || !(pfd.revents & POLLIN)) {
-        enif_mutex_unlock(adap->rx_lock);
-        return make_error_errno(env, timeout_ms > 0 ? ETIMEDOUT : EAGAIN);
-    }
-    if (cec_ioctl(fd, CEC_RECEIVE, &msg) != 0) {
-        int err = errno;
-        enif_mutex_unlock(adap->rx_lock);
-        return make_error_errno(env, err);
-    }
-    enif_mutex_unlock(adap->rx_lock);
+
+    release_fd(adap);
 
     uint32_t len = msg.len <= CEC_MAX_MSG_SIZE ? msg.len : CEC_MAX_MSG_SIZE;
     ERL_NIF_TERM keys[4] = {
@@ -659,39 +1021,60 @@ static ERL_NIF_TERM nif_adapter_receive(ErlNifEnv *env, int argc, const ERL_NIF_
 
 static ERL_NIF_TERM nif_adapter_dequeue_event(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     cadence_adap_t *adap;
-    int fd;
+    int fd, wakeup_fd;
     if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
         return enif_make_badarg(env);
+    }
+    if (!acquire_fd(adap, &fd, &wakeup_fd)) {
+        return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
 
     struct cec_event ev;
     memset(&ev, 0, sizeof(ev));
 
     enif_mutex_lock(adap->dq_lock);
-    if (!get_open_fd(adap, &fd)) {
+
+    enif_mutex_lock(adap->lock);
+    int is_closed = adap->closed;
+    enif_mutex_unlock(adap->lock);
+    if (is_closed) {
         enif_mutex_unlock(adap->dq_lock);
+        release_fd(adap);
         return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
-    struct pollfd pfd = { .fd = fd, .events = POLLPRI, .revents = 0 };
+
+    struct pollfd pfd[2] = {
+        { .fd = fd, .events = POLLPRI, .revents = 0 },
+        { .fd = wakeup_fd, .events = POLLIN, .revents = 0 }
+    };
     int pret;
     do {
-        pret = poll(&pfd, 1, 0);
+        pret = poll(pfd, 2, 0);
     } while (pret == -1 && errno == EINTR);
     if (pret < 0) {
         int err = errno;
         enif_mutex_unlock(adap->dq_lock);
+        release_fd(adap);
         return make_error_errno(env, err);
     }
-    if (pret == 0 || !(pfd.revents & POLLPRI)) {
+    if (pfd[1].revents & POLLIN) {
         enif_mutex_unlock(adap->dq_lock);
+        release_fd(adap);
+        return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    }
+    if (pret == 0 || !(pfd[0].revents & POLLPRI)) {
+        enif_mutex_unlock(adap->dq_lock);
+        release_fd(adap);
         return make_error_errno(env, EAGAIN);
     }
-    if (cec_ioctl(fd, CEC_DQEVENT, &ev) != 0) {
-        int err = errno;
-        enif_mutex_unlock(adap->dq_lock);
+    int rc = cec_ioctl(fd, CEC_DQEVENT, &ev);
+    int err = errno;
+    enif_mutex_unlock(adap->dq_lock);
+    release_fd(adap);
+
+    if (rc != 0) {
         return make_error_errno(env, err);
     }
-    enif_mutex_unlock(adap->dq_lock);
 
     if (ev.event == CEC_EVENT_STATE_CHANGE) {
         ERL_NIF_TERM keys[5] = {
@@ -733,12 +1116,22 @@ static ERL_NIF_TERM nif_adapter_dequeue_event(ErlNifEnv *env, int argc, const ER
 
     ERL_NIF_TERM type_atom = ATOM_UNKNOWN;
     switch (ev.event) {
+#ifdef CEC_EVENT_PIN_CEC_LOW
         case CEC_EVENT_PIN_CEC_LOW: type_atom = ATOM_PIN_CEC_LOW; break;
+#endif
+#ifdef CEC_EVENT_PIN_CEC_HIGH
         case CEC_EVENT_PIN_CEC_HIGH: type_atom = ATOM_PIN_CEC_HIGH; break;
+#endif
+#ifdef CEC_EVENT_PIN_HPD_LOW
         case CEC_EVENT_PIN_HPD_LOW: type_atom = ATOM_PIN_HPD_LOW; break;
+#endif
+#ifdef CEC_EVENT_PIN_HPD_HIGH
         case CEC_EVENT_PIN_HPD_HIGH: type_atom = ATOM_PIN_HPD_HIGH; break;
+#endif
 #ifdef CEC_EVENT_PIN_5V_LOW
         case CEC_EVENT_PIN_5V_LOW: type_atom = ATOM_PIN_5V_LOW; break;
+#endif
+#ifdef CEC_EVENT_PIN_5V_HIGH
         case CEC_EVENT_PIN_5V_HIGH: type_atom = ATOM_PIN_5V_HIGH; break;
 #endif
         default: break;
@@ -761,7 +1154,74 @@ static ERL_NIF_TERM nif_adapter_dequeue_event(ErlNifEnv *env, int argc, const ER
     return enif_make_tuple2(env, ATOM_OK, map);
 }
 
-static ERL_NIF_TERM nif_adapter_select_read(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+static ERL_NIF_TERM nif_adapter_watch_start(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    cadence_adap_t *adap;
+    ErlNifPid self_pid;
+    if (argc != 1 ||
+        !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap) ||
+        !enif_self(env, &self_pid)) {
+        return enif_make_badarg(env);
+    }
+
+    enif_mutex_lock(adap->lock);
+    if (adap->closed || adap->fd < 0) {
+        enif_mutex_unlock(adap->lock);
+        return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    }
+    if (adap->watching) {
+        enif_mutex_unlock(adap->lock);
+        return make_error_atom(env, "ebusy");
+    }
+    adap->watching = 1;
+    adap->watch_stop = 0;
+    adap->watch_armed = 1;
+    drain_eventfd(adap->watch_wake_fd);
+    enif_mutex_unlock(adap->lock);
+
+    ErlNifMonitor mon;
+    if (enif_monitor_process(env, adap, &self_pid, &mon) != 0) {
+        enif_mutex_lock(adap->lock);
+        adap->watching = 0;
+        adap->watch_armed = 0;
+        enif_mutex_unlock(adap->lock);
+        return make_error_atom(env, "noproc");
+    }
+
+    enif_keep_resource(adap);
+
+    enif_mutex_lock(adap->lock);
+    if (adap->closed || adap->fd < 0) {
+        adap->watching = 0;
+        adap->watch_armed = 0;
+        enif_mutex_unlock(adap->lock);
+        enif_demonitor_process(env, adap, &mon);
+        enif_release_resource(adap);
+        return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
+    }
+
+    adap->watch_pid = self_pid;
+    adap->watch_mon = mon;
+    adap->has_watch_mon = 1;
+
+    ErlNifTid tid;
+    char tname[] = "cadence_watch";
+    if (enif_thread_create(tname, &tid, watcher_thread_main, adap, NULL) != 0) {
+        adap->watching = 0;
+        adap->watch_armed = 0;
+        adap->has_watch_mon = 0;
+        enif_mutex_unlock(adap->lock);
+        enif_demonitor_process(env, adap, &mon);
+        enif_release_resource(adap);
+        return make_error_atom(env, "enomem");
+    }
+    adap->watch_tid = tid;
+    adap->has_watch_tid = 1;
+    enif_mutex_unlock(adap->lock);
+
+    return ATOM_OK;
+}
+
+static ERL_NIF_TERM nif_adapter_watch_arm(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
     cadence_adap_t *adap;
     if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
         return enif_make_badarg(env);
@@ -772,23 +1232,68 @@ static ERL_NIF_TERM nif_adapter_select_read(ErlNifEnv *env, int argc, const ERL_
         enif_mutex_unlock(adap->lock);
         return enif_make_tuple2(env, ATOM_ERROR, ATOM_CLOSED);
     }
-    int ret = enif_select(env, (ErlNifEvent)adap->fd, ERL_NIF_SELECT_READ, adap, NULL, ATOM_READ_TAG);
-    if (ret >= 0) {
-        adap->selected = 1;
+    if (!adap->watching || adap->watch_stop) {
+        enif_mutex_unlock(adap->lock);
+        return make_error_atom(env, "not_watching");
     }
+    adap->watch_armed = 1;
+    enif_cond_signal(adap->watch_cond);
     enif_mutex_unlock(adap->lock);
 
-    if (ret < 0) {
-        return make_error_atom(env, "select_failed");
+    return ATOM_OK;
+}
+
+static ERL_NIF_TERM nif_adapter_watch_stop(ErlNifEnv *env, int argc, const ERL_NIF_TERM argv[]) {
+    cadence_adap_t *adap;
+    if (argc != 1 || !enif_get_resource(env, argv[0], ADAP_RES_TYPE, (void **)&adap)) {
+        return enif_make_badarg(env);
     }
+
+    int should_join = 0;
+    int should_demonitor = 0;
+    ErlNifTid tid_to_join;
+    ErlNifMonitor mon_to_remove;
+
+    enif_mutex_lock(adap->lock);
+    adap->watch_stop = 1;
+    adap->watch_armed = 0;
+    if (adap->has_watch_mon) {
+        mon_to_remove = adap->watch_mon;
+        adap->has_watch_mon = 0;
+        should_demonitor = 1;
+    }
+    if (adap->has_watch_tid) {
+        tid_to_join = adap->watch_tid;
+        adap->has_watch_tid = 0;
+        should_join = 1;
+    }
+    enif_cond_broadcast(adap->watch_cond);
+    signal_eventfd(adap->watch_wake_fd);
+    enif_mutex_unlock(adap->lock);
+
+    if (should_demonitor) {
+        enif_demonitor_process(env, adap, &mon_to_remove);
+    }
+    if (should_join) {
+        enif_thread_join(tid_to_join, NULL);
+        enif_mutex_lock(adap->lock);
+        adap->watching = 0;
+        if (!adap->closed) {
+            adap->watch_stop = 0;
+            drain_eventfd(adap->watch_wake_fd);
+        }
+        enif_cond_broadcast(adap->watch_cond);
+        enif_mutex_unlock(adap->lock);
+    }
+
     return ATOM_OK;
 }
 
 static int init_nif_state(ErlNifEnv *env, ErlNifResourceFlags flags) {
     ErlNifResourceTypeInit adap_init = {
         .dtor = adap_res_dtor,
-        .stop = adap_res_stop,
-        .down = NULL,
+        .stop = NULL,
+        .down = adap_res_down,
         .members = 3,
         .dyncall = NULL
     };
@@ -799,7 +1304,10 @@ static int init_nif_state(ErlNifEnv *env, ErlNifResourceFlags flags) {
     ATOM_ERROR = enif_make_atom(env, "error");
     ATOM_NIL = enif_make_atom(env, "nil");
     ATOM_CLOSED = enif_make_atom(env, "closed");
-    ATOM_READ_TAG = enif_make_atom(env, "cadence_cec_read");
+    ATOM_CADENCE_READY = enif_make_atom(env, "cadence_ready");
+    ATOM_RX = enif_make_atom(env, "rx");
+    ATOM_EVENT = enif_make_atom(env, "event");
+    ATOM_HUP = enif_make_atom(env, "hup");
     ATOM_STATE_CHANGE = enif_make_atom(env, "state_change");
     ATOM_LOST_MSGS = enif_make_atom(env, "lost_msgs");
     ATOM_PIN_CEC_LOW = enif_make_atom(env, "pin_cec_low");
@@ -828,20 +1336,22 @@ static int nif_upgrade(ErlNifEnv *env, void **priv_data, void **old_priv_data, E
 }
 
 static ErlNifFunc nif_funcs[] = {
-    {"adapter_open", 2, nif_adapter_open, 0},
-    {"adapter_close", 1, nif_adapter_close, 0},
-    {"adapter_caps", 1, nif_adapter_caps, 0},
-    {"adapter_get_mode", 1, nif_adapter_get_mode, 0},
-    {"adapter_set_mode", 2, nif_adapter_set_mode, 0},
-    {"adapter_get_phys_addr", 1, nif_adapter_get_phys_addr, 0},
-    {"adapter_set_phys_addr", 2, nif_adapter_set_phys_addr, 0},
-    {"adapter_get_log_addrs", 1, nif_adapter_get_log_addrs, 0},
+    {"adapter_open", 2, nif_adapter_open, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_close", 1, nif_adapter_close, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_caps", 1, nif_adapter_caps, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_get_mode", 1, nif_adapter_get_mode, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_set_mode", 2, nif_adapter_set_mode, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_get_phys_addr", 1, nif_adapter_get_phys_addr, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_set_phys_addr", 2, nif_adapter_set_phys_addr, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_get_log_addrs", 1, nif_adapter_get_log_addrs, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"adapter_set_log_addrs", 6, nif_adapter_set_log_addrs, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"adapter_get_connector_info", 1, nif_adapter_get_connector_info, 0},
+    {"adapter_get_connector_info", 1, nif_adapter_get_connector_info, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"adapter_transmit", 5, nif_adapter_transmit, ERL_NIF_DIRTY_JOB_IO_BOUND},
     {"adapter_receive", 2, nif_adapter_receive, ERL_NIF_DIRTY_JOB_IO_BOUND},
-    {"adapter_dequeue_event", 1, nif_adapter_dequeue_event, 0},
-    {"adapter_select_read", 1, nif_adapter_select_read, 0}
+    {"adapter_dequeue_event", 1, nif_adapter_dequeue_event, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_watch_start", 1, nif_adapter_watch_start, ERL_NIF_DIRTY_JOB_IO_BOUND},
+    {"adapter_watch_arm", 1, nif_adapter_watch_arm, 0},
+    {"adapter_watch_stop", 1, nif_adapter_watch_stop, ERL_NIF_DIRTY_JOB_IO_BOUND}
 };
 
 ERL_NIF_INIT(Elixir.Cadence.NIF, nif_funcs, nif_load, NULL, nif_upgrade, NULL)

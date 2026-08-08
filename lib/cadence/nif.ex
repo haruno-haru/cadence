@@ -10,10 +10,12 @@ defmodule Cadence.NIF do
     case :erlang.load_nif(String.to_charlist(path), 0) do
       :ok ->
         :persistent_term.put({__MODULE__, :loaded}, true)
+        :persistent_term.put({__MODULE__, :load_error}, nil)
         :ok
 
-      {:error, _reason} ->
+      {:error, reason} ->
         :persistent_term.put({__MODULE__, :loaded}, false)
+        :persistent_term.put({__MODULE__, :load_error}, reason)
         :ok
     end
   end
@@ -21,6 +23,10 @@ defmodule Cadence.NIF do
   @doc false
   @spec loaded?() :: boolean()
   def loaded?, do: :persistent_term.get({__MODULE__, :loaded}, false)
+
+  @doc false
+  @spec load_error() :: term() | nil
+  def load_error, do: :persistent_term.get({__MODULE__, :load_error}, nil)
 
   def adapter_open(_path, _mode), do: :erlang.nif_error(:nif_not_loaded)
   def adapter_close(_adap), do: :erlang.nif_error(:nif_not_loaded)
@@ -41,5 +47,7 @@ defmodule Cadence.NIF do
 
   def adapter_receive(_adap, _timeout), do: :erlang.nif_error(:nif_not_loaded)
   def adapter_dequeue_event(_adap), do: :erlang.nif_error(:nif_not_loaded)
-  def adapter_select_read(_adap), do: :erlang.nif_error(:nif_not_loaded)
+  def adapter_watch_start(_adap), do: :erlang.nif_error(:nif_not_loaded)
+  def adapter_watch_arm(_adap), do: :erlang.nif_error(:nif_not_loaded)
+  def adapter_watch_stop(_adap), do: :erlang.nif_error(:nif_not_loaded)
 end

@@ -17,7 +17,7 @@ defmodule Cadence.MixProject do
       make_precompiler_url: @precompiler_url,
       make_precompiler_filename: "cadence_nif",
       make_precompiler_priv_paths: ["cadence_nif.so"],
-      make_precompiler_nif_versions: [versions: ["2.17"]],
+      make_precompiler_nif_versions: [versions: ["2.16", "2.17"]],
       make_force_build: force_build?(),
       make_clean: ["clean"],
       cc_precompiler: cc_precompiler_config(),

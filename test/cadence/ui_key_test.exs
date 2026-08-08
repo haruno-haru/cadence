@@ -23,9 +23,26 @@ defmodule Cadence.UIKeyTest do
       assert {:ok, byte} = UIKey.encode(key)
       assert UIKey.decode(byte) == key
     end
+  end
 
-    assert UIKey.encode(0x7F) == {:ok, 0x7F}
-    assert UIKey.decode(0x7F) == {:unknown, 0x7F}
-    assert {:error, {:unknown_ui_key, :not_a_key}} = UIKey.encode(:not_a_key)
+  test "round-trips unknown UI key bytes and rejects out-of-range inputs" do
+    for byte <- [0x7F, 0x99, 0xFF] do
+      decoded = UIKey.decode(byte)
+      assert decoded == {:unknown, byte}
+      assert UIKey.encode(decoded) == {:ok, byte}
+      assert UIKey.encode(byte) == {:ok, byte}
+    end
+
+    for bad <- [
+          :not_a_key,
+          -1,
+          256,
+          {:unknown, -1},
+          {:unknown, 256},
+          {:unknown, :bad},
+          "volume_up"
+        ] do
+      assert {:error, {:unknown_ui_key, ^bad}} = UIKey.encode(bad)
+    end
   end
 end

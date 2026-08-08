@@ -71,10 +71,11 @@ defmodule Cadence.UIKey do
 
   @key_to_code Map.new(@code_to_key, fn {code, key} -> {key, code} end)
 
-  @type key :: atom() | 0..255
+  @type key :: atom() | 0..255 | {:unknown, byte()}
 
   @doc """
-  Encodes a symbolic key atom (such as `:volume_up`, `:mute`, `:select`) or raw byte into a CEC UI command byte.
+  Encodes a symbolic key atom (such as `:volume_up`, `:mute`, `:select`), raw byte,
+  or `{:unknown, byte}` into a CEC UI command byte.
 
   ## Examples
 
@@ -83,8 +84,14 @@ defmodule Cadence.UIKey do
 
       iex> Cadence.UIKey.encode(:mute)
       {:ok, 0x43}
+
+      iex> Cadence.UIKey.encode({:unknown, 0x7F})
+      {:ok, 0x7F}
   """
   @spec encode(key()) :: {:ok, byte()} | {:error, {:unknown_ui_key, term()}}
+  def encode({:unknown, code}) when is_integer(code) and code >= 0 and code <= 255,
+    do: {:ok, code}
+
   def encode(code) when is_integer(code) and code >= 0 and code <= 255, do: {:ok, code}
 
   def encode(key) when is_atom(key) do
