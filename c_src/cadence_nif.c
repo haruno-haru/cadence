@@ -181,20 +181,43 @@ static int acquire_fd(cadence_adap_t *adap, int *fd_out, int *wakeup_fd_out) {
     return 1;
 }
 
+static void collect_closeable_fds_locked(cadence_adap_t *adap, int fds[3]) {
+    fds[0] = fds[1] = fds[2] = -1;
+    if (adap->closed && adap->active_ops == 0) {
+        if (adap->fd >= 0) {
+            fds[0] = adap->fd;
+            adap->fd = -1;
+        }
+        if (!adap->watching && !adap->has_watch_tid) {
+            if (adap->wakeup_fd >= 0) {
+                fds[1] = adap->wakeup_fd;
+                adap->wakeup_fd = -1;
+            }
+            if (adap->watch_wake_fd >= 0) {
+                fds[2] = adap->watch_wake_fd;
+                adap->watch_wake_fd = -1;
+            }
+        }
+    }
+}
+
+static void close_fd_array(int fds[3]) {
+    for (int i = 0; i < 3; i++) {
+        if (fds[i] >= 0) {
+            close(fds[i]);
+        }
+    }
+}
+
 static void release_fd(cadence_adap_t *adap) {
-    int fd_to_close = -1;
+    int fds[3];
     enif_mutex_lock(adap->lock);
     if (adap->active_ops > 0) {
         adap->active_ops--;
     }
-    if (adap->closed && adap->active_ops == 0 && adap->fd >= 0) {
-        fd_to_close = adap->fd;
-        adap->fd = -1;
-    }
+    collect_closeable_fds_locked(adap, fds);
     enif_mutex_unlock(adap->lock);
-    if (fd_to_close >= 0) {
-        close(fd_to_close);
-    }
+    close_fd_array(fds);
 }
 
 static void adap_res_down(ErlNifEnv *env, void *obj, ErlNifPid *pid, ErlNifMonitor *mon) {
@@ -354,6 +377,7 @@ static void *watcher_thread_main(void *arg) {
     }
 
     enif_mutex_lock(adap->lock);
+    adap->watching = 0;
     adap->watch_stop = 1;
     adap->watch_armed = 0;
     enif_cond_broadcast(adap->watch_cond);
@@ -513,7 +537,7 @@ static ERL_NIF_TERM nif_adapter_close(ErlNifEnv *env, int argc, const ERL_NIF_TE
         return enif_make_badarg(env);
     }
 
-    int fd_to_close = -1;
+    int fds[3] = {-1, -1, -1};
     int should_join = 0;
     int should_demonitor = 0;
     ErlNifTid tid_to_join;
@@ -533,12 +557,11 @@ static ERL_NIF_TERM nif_adapter_close(ErlNifEnv *env, int argc, const ERL_NIF_TE
         adap->has_watch_tid = 0;
         should_join = 1;
     }
-    if (adap->active_ops == 0 && adap->fd >= 0) {
-        fd_to_close = adap->fd;
-        adap->fd = -1;
-    }
     enif_cond_broadcast(adap->watch_cond);
     signal_eventfd(adap->wakeup_fd);
+    if (!should_join) {
+        collect_closeable_fds_locked(adap, fds);
+    }
     enif_mutex_unlock(adap->lock);
 
     if (should_demonitor) {
@@ -548,16 +571,11 @@ static ERL_NIF_TERM nif_adapter_close(ErlNifEnv *env, int argc, const ERL_NIF_TE
         enif_thread_join(tid_to_join, NULL);
         enif_mutex_lock(adap->lock);
         adap->watching = 0;
-        if (fd_to_close < 0 && adap->active_ops == 0 && adap->fd >= 0) {
-            fd_to_close = adap->fd;
-            adap->fd = -1;
-        }
+        collect_closeable_fds_locked(adap, fds);
         enif_cond_broadcast(adap->watch_cond);
         enif_mutex_unlock(adap->lock);
     }
-    if (fd_to_close >= 0) {
-        close(fd_to_close);
-    }
+    close_fd_array(fds);
     return ATOM_OK;
 }
 
